@@ -5,6 +5,7 @@ import {
   extractAssetUrls,
   extractChirpFontUrls,
   fontFileName,
+  isAllowedAssetUrl,
   localAssetName,
 } from "../src/lib/assets";
 
@@ -22,6 +23,17 @@ describe("extractAssetUrls", () => {
     expect(urls.some((u) => u.includes("profile_images"))).toBe(true);
   });
 
+  test("finds audio and nested source urls", () => {
+    const html = [
+      '<audio src="https://video.twimg.com/dm_voice/a.mp3"></audio>',
+      '<audio><source src="https://video.twimg.com/dm_voice/b.m4a" type="audio/mp4"></audio>',
+    ].join("");
+    expect(extractAssetUrls([html])).toEqual([
+      "https://video.twimg.com/dm_voice/a.mp3",
+      "https://video.twimg.com/dm_voice/b.m4a",
+    ]);
+  });
+
   test("deduplicates urls across blobs", () => {
     const html = '<img src="https://pbs.twimg.com/media/same.jpg">';
     expect(extractAssetUrls([html, html])).toHaveLength(1);
@@ -30,6 +42,22 @@ describe("extractAssetUrls", () => {
   test("ignores blob and relative sources", () => {
     const html = '<video src="blob:https://x.com/uuid"></video><img src="/local.png">';
     expect(extractAssetUrls([html])).toHaveLength(0);
+  });
+
+  test("ignores remote hosts outside X media CDNs", () => {
+    const html =
+      '<img src="https://example.com/tracker.png"><img src="https://pbs.twimg.com/media/ok.jpg">';
+    expect(extractAssetUrls([html])).toEqual(["https://pbs.twimg.com/media/ok.jpg"]);
+  });
+});
+
+describe("isAllowedAssetUrl", () => {
+  test("allows only the X media origins used by the extension", () => {
+    expect(isAllowedAssetUrl("https://pbs.twimg.com/media/a.jpg")).toBe(true);
+    expect(isAllowedAssetUrl("https://video.twimg.com/video/a.mp4")).toBe(true);
+    expect(isAllowedAssetUrl("https://abs.twimg.com/font.woff2")).toBe(true);
+    expect(isAllowedAssetUrl("https://example.com/collect")).toBe(false);
+    expect(isAllowedAssetUrl("not a url")).toBe(false);
   });
 });
 
@@ -78,6 +106,9 @@ describe("blobAssetName", () => {
   test("derives extension from the mime type", () => {
     expect(blobAssetName("blob:https://x.com/aaa", "image/jpeg").endsWith(".jpg")).toBe(true);
     expect(blobAssetName("blob:https://x.com/aaa", "video/mp4").endsWith(".mp4")).toBe(true);
+    expect(blobAssetName("blob:https://x.com/aaa", "audio/mpeg").endsWith(".mp3")).toBe(true);
+    expect(blobAssetName("blob:https://x.com/aaa", "audio/mp4").endsWith(".m4a")).toBe(true);
+    expect(blobAssetName("blob:https://x.com/aaa", "audio/ogg").endsWith(".ogg")).toBe(true);
     expect(
       blobAssetName("blob:https://x.com/aaa", "application/octet-stream").endsWith(".bin"),
     ).toBe(true);

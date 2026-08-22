@@ -11,13 +11,16 @@
     "service_worker": "background.js",
     "type": "module"
   },
-  "permissions": ["scripting", "downloads", "debugger"],
+  "permissions": ["scripting", "downloads", "debugger", "unlimitedStorage"],
   "host_permissions": [
     "https://x.com/*",
     "https://pbs.twimg.com/*",
     "https://video.twimg.com/*",
     "https://abs.twimg.com/*"
   ],
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'; base-uri 'none'; connect-src https://pbs.twimg.com https://video.twimg.com https://abs.twimg.com; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
+  },
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",

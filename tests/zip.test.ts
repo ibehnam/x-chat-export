@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildZip, crc32 } from "../src/lib/zip";
+import { buildZip, crc32, StreamingZipWriter } from "../src/lib/zip";
 
 function readU32(bytes: Uint8Array, offset: number): number {
   return new DataView(bytes.buffer, bytes.byteOffset + offset, 4).getUint32(0, true);
@@ -64,5 +64,45 @@ describe("buildZip", () => {
     expect(readU32(zip, centralStart)).toBe(0x02014b50);
     const firstOffset = readU32(zip, centralStart + 42);
     expect(readU32(zip, firstOffset)).toBe(0x04034b50);
+  });
+});
+
+describe("StreamingZipWriter", () => {
+  test("writes chunked ZIP64 entries without collecting their payloads", async () => {
+    const chunks: Uint8Array[] = [];
+    const writer = new StreamingZipWriter({
+      async write(bytes) {
+        chunks.push(bytes.slice());
+      },
+    });
+    async function* payload(): AsyncGenerator<Uint8Array> {
+      yield new Uint8Array([1, 2]);
+      yield new Uint8Array([3, 4, 5]);
+    }
+    await writer.add("chat/index.html", payload());
+    const length = await writer.close();
+    const archive = new Uint8Array(Number(length));
+    let offset = 0;
+    for (const chunk of chunks) {
+      archive.set(chunk, offset);
+      offset += chunk.length;
+    }
+    expect(readU32(archive, 0)).toBe(0x04034b50);
+    const nameLength = readU16(archive, 26);
+    const extraLength = readU16(archive, 28);
+    const dataOffset = 30 + nameLength + extraLength;
+    expect([...archive.subarray(dataOffset, dataOffset + 5)]).toEqual([1, 2, 3, 4, 5]);
+    expect(readU32(archive, dataOffset + 5)).toBe(0x08074b50);
+    expect(readU32(archive, dataOffset + 9)).toBe(crc32(new Uint8Array([1, 2, 3, 4, 5])));
+    expect(chunks.some((chunk) => chunk.length === 2)).toBe(true);
+    expect(chunks.some((chunk) => chunk.length === 3)).toBe(true);
+    expect(archive.includes(0x50)).toBe(true);
+    expect(readU32(archive, archive.length - 22)).toBe(0x06054b50);
+  });
+
+  test("rejects duplicate entries before corrupting the central directory", async () => {
+    const writer = new StreamingZipWriter({ async write() {} });
+    await writer.add("same", new Uint8Array());
+    await expect(writer.add("same", new Uint8Array())).rejects.toThrow("duplicate zip entry");
   });
 });

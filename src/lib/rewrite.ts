@@ -19,7 +19,8 @@ export function rewriteItemHtml(html: string, options: RewriteOptions): string {
   for (const [url, name] of Object.entries(options.blobFileNames)) {
     out = out.split(`src="${url}"`).join(`src="assets/${name}"`);
   }
-  out = out.replace(/src="blob:[^"]+"/g, `src="${MISSING_MEDIA_PLACEHOLDER}"`);
+  out = out.replace(/(<img\b[^>]*\bsrc=")blob:[^"]+("[^>]*>)/g, `$1${MISSING_MEDIA_PLACEHOLDER}$2`);
+  out = out.replace(/\s+src="blob:[^"]+"/g, "");
   out = out.replace(/\s+srcset="[^"]*"/g, "");
   out = out.replace(/<video /g, "<video muted ");
   out = out.replace(/(href|data-href)="\//g, '$1="https://x.com/');

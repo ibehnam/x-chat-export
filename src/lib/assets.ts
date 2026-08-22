@@ -1,10 +1,26 @@
 const SRC_PATTERNS = [
   /<img[^>]+src="(https:[^"]+)"/g,
   /<video[^>]+src="(https:[^"]+)"/g,
+  /<audio[^>]+src="(https:[^"]+)"/g,
+  /<source[^>]+src="(https:[^"]+)"/g,
   /background-image:\s*url\(&quot;(https:[^&]+)&quot;\)/g,
 ];
 
-export function extractAssetUrls(htmlBlobs: string[]): string[] {
+const ASSET_ORIGINS = new Set([
+  "https://abs.twimg.com",
+  "https://pbs.twimg.com",
+  "https://video.twimg.com",
+]);
+
+export function isAllowedAssetUrl(input: string): boolean {
+  try {
+    return ASSET_ORIGINS.has(new URL(input).origin);
+  } catch {
+    return false;
+  }
+}
+
+export function extractAssetUrls(htmlBlobs: Iterable<string>): string[] {
   const urls = new Set<string>();
   for (const html of htmlBlobs) {
     for (const pattern of SRC_PATTERNS) {
@@ -12,7 +28,7 @@ export function extractAssetUrls(htmlBlobs: string[]): string[] {
       let match = pattern.exec(html);
       while (match !== null) {
         const url = match[1];
-        if (url !== undefined) urls.add(url);
+        if (url !== undefined && isAllowedAssetUrl(url)) urls.add(url);
         match = pattern.exec(html);
       }
     }
@@ -51,14 +67,29 @@ export function buildAssetManifest(urls: string[]): Record<string, string> {
   return manifest;
 }
 
+const AUDIO_EXTENSIONS = [
+  [/(?:mpeg|mp3)/, ".mp3"],
+  [/(?:mp4|m4a)/, ".m4a"],
+  [/ogg/, ".ogg"],
+  [/(?:wav|wave)/, ".wav"],
+  [/aac/, ".aac"],
+  [/opus/, ".opus"],
+  [/webm/, ".webm"],
+] as const;
+
+const MEDIA_EXTENSIONS = [
+  [/mp4/, ".mp4"],
+  [/webm/, ".webm"],
+  [/png/, ".png"],
+  [/jpeg/, ".jpg"],
+  [/gif/, ".gif"],
+  [/webp/, ".webp"],
+] as const;
+
 function extensionForMime(mimeType: string): string {
-  if (mimeType.includes("mp4")) return ".mp4";
-  if (mimeType.includes("webm")) return ".webm";
-  if (mimeType.includes("png")) return ".png";
-  if (mimeType.includes("jpeg")) return ".jpg";
-  if (mimeType.includes("gif")) return ".gif";
-  if (mimeType.includes("webp")) return ".webp";
-  return ".bin";
+  const normalized = mimeType.toLowerCase();
+  const candidates = normalized.startsWith("audio/") ? AUDIO_EXTENSIONS : MEDIA_EXTENSIONS;
+  return candidates.find(([pattern]) => pattern.test(normalized))?.[1] ?? ".bin";
 }
 
 export function blobAssetName(url: string, mimeType: string): string {

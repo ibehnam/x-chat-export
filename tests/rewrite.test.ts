@@ -65,6 +65,17 @@ describe("blob source rewriting", () => {
     expect(out).not.toContain("blob:");
     expect(out).toContain("data:image/svg+xml");
   });
+
+  test("rewrites captured voice sources and removes unavailable ones", () => {
+    const html =
+      '<audio controls src="blob:https://x.com/voice"><source src="blob:https://x.com/gone" type="audio/mp4"></audio>';
+    const out = rewriteItemHtml(html, {
+      assetManifest: {},
+      blobFileNames: { "blob:https://x.com/voice": "voice.m4a" },
+    });
+    expect(out).toContain('<audio controls src="assets/voice.m4a">');
+    expect(out).not.toContain("blob:");
+  });
 });
 
 describe("rewriteFontUrls", () => {

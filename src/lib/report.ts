@@ -6,6 +6,7 @@ export interface ReportInputs {
   trustedScrollUsed: boolean;
   remoteAssetCount: number;
   fontCount: number;
+  missingRemoteAssetCount: number;
 }
 
 export interface ExportReport {
@@ -18,7 +19,12 @@ export interface ExportReport {
     reachedStart: boolean;
     trustedScrollUsed: boolean;
   };
-  media: { remoteAssets: number; inChatMedia: number; fonts: number };
+  media: {
+    remoteAssets: number;
+    inChatMedia: number;
+    fonts: number;
+    missingRemoteAssets: number;
+  };
 }
 
 export function buildExportReport(inputs: ReportInputs): ExportReport {
@@ -38,6 +44,7 @@ export function buildExportReport(inputs: ReportInputs): ExportReport {
       remoteAssets: inputs.remoteAssetCount,
       inChatMedia: capture.blobMedia.length,
       fonts: inputs.fontCount,
+      missingRemoteAssets: inputs.missingRemoteAssetCount,
     },
   };
 }

@@ -4,13 +4,24 @@ import {
   extractAssetUrls,
   extractChirpFontUrls,
   fontFileName,
+  isAllowedAssetUrl,
 } from "../lib/assets";
-import { base64ToBytes } from "../lib/base64";
 import { conversationSlug } from "../lib/naming";
-import { buildPage } from "../lib/page";
+import { READ_ONLY_FETCH_INIT } from "../lib/network";
+import { buildPageChunks } from "../lib/page";
 import { buildExportReport } from "../lib/report";
-import type { Capture, ContentMessage, ZipEntry } from "../lib/types";
-import { buildZip } from "../lib/zip";
+import { CaptureAssembler } from "../lib/transfer";
+import type {
+  Capture,
+  CaptureTransferMessage,
+  ContentMessage,
+  ExporterMessage,
+  ResolvedVoiceSource,
+} from "../lib/types";
+import { normalizeVoiceSources, probeVoiceSourcesInPage } from "../lib/voice";
+import type { WorkspaceFile } from "../lib/workspace";
+import { ExportWorkspace } from "../lib/workspace";
+import { StreamingZipWriter } from "../lib/zip";
 
 const STEP_IDS = ["connect", "capture", "assets", "build", "download"] as const;
 type StepId = (typeof STEP_IDS)[number];
@@ -22,6 +33,16 @@ const STEP_LABELS: Record<StepId, string> = {
   build: "Build the offline page",
   download: "Save the zip archive",
 };
+
+function describeError(error: unknown): string {
+  if (error instanceof DOMException && error.name === "QuotaExceededError") {
+    return "Not enough local disk space is available to stage the complete export.";
+  }
+  if (error instanceof DOMException && error.name === "SecurityError") {
+    return "Local streaming storage is unavailable in this browser profile.";
+  }
+  return error instanceof Error ? error.message : String(error);
+}
 
 class Ui {
   private steps = new Map<StepId, HTMLElement>();
@@ -103,6 +124,23 @@ class TrustedScroller {
       });
   }
 
+  async probeVoiceSources(): Promise<ResolvedVoiceSource[]> {
+    try {
+      const results = await chrome.scripting.executeScript({
+        target: { tabId: this.tabId },
+        world: "MAIN",
+        func: probeVoiceSourcesInPage,
+      });
+      const combined: unknown[] = [];
+      for (const injection of results) {
+        if (Array.isArray(injection.result)) combined.push(...injection.result);
+      }
+      return normalizeVoiceSources(combined);
+    } catch {
+      return [];
+    }
+  }
+
   async detach(): Promise<void> {
     if (!this.attached) return;
     this.attached = false;
@@ -135,42 +173,74 @@ function showCaptureStatus(
   trustedScrollAvailable: boolean,
 ): void {
   const status = message.status;
-  if (status.phase !== "scrolling-up" && status.phase !== "hydrating") return;
-  const direction = status.phase === "scrolling-up" ? "reading history" : "loading media";
-  ui.setState("capture", "active", `${status.itemCount} items, ${direction}`);
-  if (!status.manualHint) {
-    ui.setNote("");
+  if (status.phase === "scrolling-up" || status.phase === "hydrating") {
+    const direction = status.phase === "scrolling-up" ? "reading history" : "loading media";
+    ui.setState("capture", "active", `${status.itemCount} items, ${direction}`);
+    if (!status.manualHint) {
+      ui.setNote("");
+      return;
+    }
+    ui.setNote(
+      trustedScrollAvailable
+        ? "Scrolling is waiting for X to load more history. Auto-scroll is still retrying; you may scroll in the same direction to help it."
+        : "Auto-scroll is unavailable in this browser. Scroll in the direction shown on the chat overlay; capture keeps recording while you scroll.",
+    );
     return;
   }
-  ui.setNote(
-    trustedScrollAvailable
-      ? "Scrolling has stalled. Switch to the chat tab and scroll through the conversation yourself; capture keeps recording while you scroll."
-      : "Auto-scroll is unavailable in this browser. Switch to the chat tab and scroll to the very start of the conversation, then back down; capture keeps recording while you scroll.",
-  );
+  if (status.phase === "collecting-media") {
+    ui.setState("capture", "active", `${status.pending} local media pending`);
+    return;
+  }
+  if (status.phase === "transferring") {
+    ui.setState(
+      "capture",
+      "active",
+      `${status.itemCount} items, transferring ${status.transferred}/${status.total}`,
+    );
+  }
 }
 
-function collectChunk(
-  chunks: string[],
-  message: Extract<ContentMessage, { kind: "capture-chunk" }>,
-  ui: Ui,
-): Capture | null {
-  chunks[message.index] = message.payload;
-  const received = chunks.filter((chunk) => chunk !== undefined).length;
-  ui.setState("capture", "active", `receiving ${received}/${message.total}`);
-  if (received < message.total) return null;
-  return JSON.parse(chunks.join("")) as Capture;
+function acknowledgeTransfer(port: chrome.runtime.Port, sequence: number, error?: string): void {
+  const message: ExporterMessage =
+    error === undefined
+      ? { kind: "capture-ack", sequence }
+      : { kind: "capture-ack", sequence, error };
+  port.postMessage(message);
+}
+
+async function receiveTransfer(
+  message: CaptureTransferMessage,
+  port: chrome.runtime.Port,
+  assembler: CaptureAssembler,
+): Promise<Capture | null> {
+  try {
+    const capture = await assembler.accept(message);
+    acknowledgeTransfer(port, message.sequence);
+    return capture;
+  } catch (error) {
+    const detail = describeError(error);
+    acknowledgeTransfer(port, message.sequence, detail);
+    throw error;
+  }
 }
 
 function runCapture(
   port: chrome.runtime.Port,
   ui: Ui,
   scroller: TrustedScroller,
+  assembler: CaptureAssembler,
 ): Promise<Capture> {
   return new Promise((resolve, reject) => {
-    const chunks: string[] = [];
-    const handle = (message: ContentMessage): void => {
+    let settled = false;
+    let processing = Promise.resolve();
+    const fail = (error: unknown): void => {
+      if (settled) return;
+      settled = true;
+      reject(error instanceof Error ? error : new Error(String(error)));
+    };
+    const handle = async (message: ContentMessage): Promise<void> => {
       if (message.kind === "error") {
-        reject(new Error(message.message));
+        fail(new Error(message.message));
         return;
       }
       if (message.kind === "status") {
@@ -181,51 +251,67 @@ function runCapture(
         scroller.scroll(message.x, message.y, message.deltaY);
         return;
       }
-      const capture = collectChunk(chunks, message, ui);
-      if (capture !== null) resolve(capture);
+      if (message.kind === "voice-probe-request") {
+        const sources = await scroller.probeVoiceSources();
+        const response: ExporterMessage = {
+          kind: "voice-probe-result",
+          requestId: message.requestId,
+          sources,
+        };
+        port.postMessage(response);
+        return;
+      }
+      const capture = await receiveTransfer(message, port, assembler);
+      if (capture !== null && !settled) {
+        settled = true;
+        resolve(capture);
+      }
     };
     port.onMessage.addListener((raw) => {
-      try {
-        handle(raw as ContentMessage);
-      } catch (error) {
-        reject(error instanceof Error ? error : new Error(String(error)));
-      }
+      processing = processing.then(() => handle(raw as ContentMessage)).catch(fail);
     });
     port.onDisconnect.addListener(() => {
-      reject(new Error("The chat tab closed or navigated away during capture."));
+      fail(new Error("The chat tab closed or navigated away during capture."));
     });
     port.postMessage({ kind: "start" });
   });
 }
 
-async function fetchBinary(url: string): Promise<Uint8Array | null> {
+async function fetchAsset(url: string): Promise<Response | null> {
+  if (!isAllowedAssetUrl(url)) return null;
   try {
-    const response = await fetch(url, { credentials: "include" });
+    const response = await fetch(url, READ_ONLY_FETCH_INIT);
     if (!response.ok) return null;
-    return new Uint8Array(await response.arrayBuffer());
+    return response;
   } catch {
     return null;
   }
 }
 
 interface FetchedAssets {
-  entries: ZipEntry[];
+  files: WorkspaceFile[];
   assetManifest: Record<string, string>;
   fontFiles: string[];
+  missing: number;
 }
 
-async function fetchAssets(capture: Capture, ui: Ui): Promise<FetchedAssets> {
-  const htmlBlobs = [
-    capture.headerHtml,
-    capture.composerHtml,
-    ...Object.values(capture.items).map((item) => item.html),
-  ];
-  const urls = extractAssetUrls(htmlBlobs);
+function* capturedHtml(capture: Capture): Generator<string> {
+  yield capture.headerHtml;
+  for (const item of Object.values(capture.items)) yield item.html;
+}
+
+async function fetchAssets(
+  capture: Capture,
+  ui: Ui,
+  workspace: ExportWorkspace,
+): Promise<FetchedAssets> {
+  const urls = extractAssetUrls(capturedHtml(capture));
   const manifest = buildAssetManifest(urls);
   const fontUrls = extractChirpFontUrls(capture.css);
   const total = urls.length + fontUrls.length;
-  const entries: ZipEntry[] = [];
+  const files: WorkspaceFile[] = [];
   const fontFiles: string[] = [];
+  let missing = 0;
   let completed = 0;
   const tick = () => {
     completed += 1;
@@ -239,11 +325,17 @@ async function fetchAssets(capture: Capture, ui: Ui): Promise<FetchedAssets> {
     while (url !== undefined) {
       const name = manifest[url];
       if (name !== undefined) {
-        const bytes = await fetchBinary(url);
-        if (bytes === null) {
+        const response = await fetchAsset(url);
+        if (response === null) {
           delete manifest[url];
+          missing += 1;
         } else {
-          entries.push({ name: `assets/${name}`, data: bytes });
+          try {
+            files.push(await workspace.stageRemote(`assets/${name}`, response));
+          } catch {
+            delete manifest[url];
+            missing += 1;
+          }
         }
       }
       tick();
@@ -253,27 +345,79 @@ async function fetchAssets(capture: Capture, ui: Ui): Promise<FetchedAssets> {
   await Promise.all(workers);
 
   for (const url of fontUrls) {
-    const bytes = await fetchBinary(url);
-    if (bytes !== null) {
+    const response = await fetchAsset(url);
+    if (response === null) {
+      missing += 1;
+    } else {
       const name = fontFileName(url);
-      fontFiles.push(name);
-      entries.push({ name: `fonts/${name}`, data: bytes });
+      try {
+        files.push(await workspace.stageRemote(`fonts/${name}`, response));
+        fontFiles.push(name);
+      } catch {
+        missing += 1;
+      }
     }
     tick();
   }
 
-  return { entries, assetManifest: manifest, fontFiles };
+  return { files, assetManifest: manifest, fontFiles, missing };
 }
 
-function blobEntries(capture: Capture): { entries: ZipEntry[]; names: Record<string, string> } {
-  const entries: ZipEntry[] = [];
+async function blobFiles(
+  capture: Capture,
+  workspace: ExportWorkspace,
+): Promise<{ files: WorkspaceFile[]; names: Record<string, string> }> {
+  const files: WorkspaceFile[] = [];
   const names: Record<string, string> = {};
   for (const media of capture.blobMedia) {
     const name = blobAssetName(media.url, media.mimeType);
     names[media.url] = name;
-    entries.push({ name: `assets/${name}`, data: base64ToBytes(media.base64) });
+    files.push(await workspace.mediaFile(media.url, `assets/${name}`));
   }
-  return { entries, names };
+  return { files, names };
+}
+
+function* encodedStrings(strings: Iterable<string>): Generator<Uint8Array> {
+  const encoder = new TextEncoder();
+  for (const value of strings) yield encoder.encode(value);
+}
+
+function waitForDownload(downloadId: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error?: Error): void => {
+      if (settled) return;
+      settled = true;
+      chrome.downloads.onChanged.removeListener(changed);
+      if (error === undefined) resolve();
+      else reject(error);
+    };
+    const changed = (delta: chrome.downloads.DownloadDelta): void => {
+      if (delta.id !== downloadId) return;
+      if (delta.state?.current === "complete") finish();
+      if (delta.state?.current === "interrupted") {
+        finish(new Error(delta.error?.current ?? "The archive download was interrupted."));
+      }
+    };
+    chrome.downloads.onChanged.addListener(changed);
+    void chrome.downloads.search({ id: downloadId }).then((items) => {
+      const item = items[0];
+      if (item?.state === "complete") finish();
+      if (item?.state === "interrupted") {
+        finish(new Error(item.error ?? "The archive download was interrupted."));
+      }
+    }, finish);
+  });
+}
+
+async function downloadFile(file: File, filename: string): Promise<void> {
+  const blobUrl = URL.createObjectURL(file);
+  try {
+    const downloadId = await chrome.downloads.download({ url: blobUrl, filename });
+    await waitForDownload(downloadId);
+  } finally {
+    URL.revokeObjectURL(blobUrl);
+  }
 }
 
 async function run(): Promise<void> {
@@ -286,7 +430,10 @@ async function run(): Promise<void> {
     return;
   }
   const trustedScroller = new TrustedScroller(tabId);
+  let workspace: ExportWorkspace | undefined;
   try {
+    workspace = await ExportWorkspace.create();
+    window.addEventListener("pagehide", () => void workspace?.cleanup(), { once: true });
     ui.setState("connect", "active");
     ui.progress(0.05);
     const port = await injectAndConnect(tabId);
@@ -298,7 +445,7 @@ async function run(): Promise<void> {
     );
     ui.setState("capture", "active");
     ui.progress(0.1);
-    const capture = await runCapture(port, ui, trustedScroller);
+    const capture = await runCapture(port, ui, trustedScroller, new CaptureAssembler(workspace));
     const trustedScrollWorked = trustedScroller.isAttached;
     await trustedScroller.detach();
     await focusSelf();
@@ -307,65 +454,76 @@ async function run(): Promise<void> {
       capture.reachedStart ? "done" : "error",
       `${capture.order.length} items`,
     );
-    ui.setNote(
-      capture.reachedStart
-        ? ""
-        : "Warning: capture never reached the start of this conversation, so the export is partial. Scroll the chat to its very beginning and run the export again.",
-    );
+    if (!capture.reachedStart) {
+      throw new Error("Capture did not reach the start, so no incomplete archive was saved.");
+    }
+    ui.setNote("");
     ui.progress(0.3);
 
     ui.setState("assets", "active");
-    const media = blobEntries(capture);
-    const fetched = await fetchAssets(capture, ui);
-    ui.setState("assets", "done", `${fetched.entries.length + media.entries.length} files`);
+    const media = await blobFiles(capture, workspace);
+    const fetched = await fetchAssets(capture, ui, workspace);
+    const assetDetail = `${fetched.files.length + media.files.length} files`;
+    ui.setState(
+      "assets",
+      "done",
+      fetched.missing === 0 ? assetDetail : `${assetDetail}, ${fetched.missing} unavailable`,
+    );
     ui.progress(0.85);
 
     ui.setState("build", "active");
-    const page = buildPage({
-      capture,
-      assetManifest: fetched.assetManifest,
-      blobFileNames: media.names,
-      fontFiles: fetched.fontFiles,
-    });
     const folder = conversationSlug(capture.title, capture.conversationId);
     const report = buildExportReport({
       capture,
       exportedAt: new Date().toISOString(),
       trustedScrollUsed: trustedScrollWorked,
-      remoteAssetCount: fetched.entries.length - fetched.fontFiles.length,
+      remoteAssetCount: fetched.files.length - fetched.fontFiles.length,
       fontCount: fetched.fontFiles.length,
+      missingRemoteAssetCount: fetched.missing,
     });
-    const zip = buildZip(
-      [
-        { name: "index.html", data: new TextEncoder().encode(page) },
-        {
-          name: "export-report.json",
-          data: new TextEncoder().encode(JSON.stringify(report, null, 2)),
-        },
-        ...fetched.entries,
-        ...media.entries,
-      ].map((entry) => ({ ...entry, name: `${folder}/${entry.name}` })),
+    const zip = new StreamingZipWriter(await workspace.openArchive());
+    for (const staged of [...fetched.files, ...media.files]) {
+      await zip.add(`${folder}/${staged.archiveName}`, staged.file);
+    }
+    await zip.add(
+      `${folder}/index.html`,
+      encodedStrings(
+        buildPageChunks({
+          capture,
+          assetManifest: fetched.assetManifest,
+          blobFileNames: media.names,
+          fontFiles: fetched.fontFiles,
+        }),
+      ),
     );
-    ui.setState("build", "done", `${(zip.length / 1024 / 1024).toFixed(1)} MB`);
+    await zip.add(
+      `${folder}/export-report.json`,
+      new TextEncoder().encode(JSON.stringify(report, null, 2)),
+    );
+    const zipSize = await zip.close();
+    const archive = await workspace.closeArchive();
+    if (BigInt(archive.size) !== zipSize)
+      throw new Error("Local archive size verification failed.");
+    ui.setState("build", "done", `${(archive.size / 1024 / 1024).toFixed(1)} MB`);
     ui.progress(0.95);
 
     ui.setState("download", "active");
-    const blobUrl = URL.createObjectURL(
-      new Blob([zip.buffer as ArrayBuffer], { type: "application/zip" }),
-    );
     const filename = `${folder}.zip`;
-    await chrome.downloads.download({ url: blobUrl, filename });
+    await downloadFile(archive, filename);
+    await workspace.cleanup();
+    workspace = undefined;
     ui.setState("download", "done", filename);
     ui.progress(1);
     ui.setNote(
-      capture.reachedStart
+      fetched.missing === 0
         ? "Unzip the archive and open index.html. The page works fully offline."
-        : "Saved, but this export is partial: capture never reached the start of the conversation.",
+        : `Saved with a warning: ${fetched.missing} remote media or font files were unavailable. See export-report.json.`,
     );
   } catch (error) {
     await trustedScroller.detach();
+    await workspace?.cleanup();
     await focusSelf();
-    const message = error instanceof Error ? error.message : String(error);
+    const message = describeError(error);
     const active = document.querySelector(".step.active");
     if (active !== null) active.className = "step error";
     ui.setNote(message);

@@ -9,13 +9,12 @@ function capture(overrides: Partial<Capture> = {}): Capture {
     title: "Hood",
     reachedStart: true,
     headerHtml: "",
-    composerHtml: "",
     htmlStyleAttr: "",
     theme: "dark",
     css: "",
     order: ["sep:Today", "message-a", "message-b"],
     items: {},
-    blobMedia: [{ url: "blob:x", mimeType: "image/jpeg", base64: "" }],
+    blobMedia: [{ url: "blob:x", mimeType: "image/jpeg", byteLength: 0 }],
     ...overrides,
   };
 }
@@ -28,6 +27,7 @@ describe("buildExportReport", () => {
       trustedScrollUsed: true,
       remoteAssetCount: 12,
       fontCount: 47,
+      missingRemoteAssetCount: 0,
     });
     expect(report.capture.items).toBe(3);
     expect(report.capture.messages).toBe(2);
@@ -41,6 +41,7 @@ describe("buildExportReport", () => {
       trustedScrollUsed: false,
       remoteAssetCount: 0,
       fontCount: 0,
+      missingRemoteAssetCount: 0,
     });
     expect(report.capture.reachedStart).toBe(false);
     expect(report.capture.trustedScrollUsed).toBe(false);
@@ -53,8 +54,14 @@ describe("buildExportReport", () => {
       trustedScrollUsed: true,
       remoteAssetCount: 12,
       fontCount: 47,
+      missingRemoteAssetCount: 3,
     });
-    expect(report.media).toEqual({ remoteAssets: 12, inChatMedia: 1, fonts: 47 });
+    expect(report.media).toEqual({
+      remoteAssets: 12,
+      inChatMedia: 1,
+      fonts: 47,
+      missingRemoteAssets: 3,
+    });
   });
 
   test("carries the conversation identity for auditing", () => {
@@ -64,6 +71,7 @@ describe("buildExportReport", () => {
       trustedScrollUsed: true,
       remoteAssetCount: 0,
       fontCount: 0,
+      missingRemoteAssetCount: 0,
     });
     expect(report.conversation).toEqual({
       title: "Hood",

@@ -1,11 +1,25 @@
 import { rewriteFontUrls, rewriteItemHtml } from "./rewrite";
-import type { Capture } from "./types";
+import type { Capture, CapturedItem } from "./types";
 
 const DEFAULT_HTML_STYLE =
   "overflow-y: scroll; overscroll-behavior-y: none; font-size: 15px; color-scheme: dark; " +
   "--chat-accent: var(--color-blue-500); --color-brand: var(--color-blue-500); " +
   "--accent: var(--color-blue-200); --accent-foreground: var(--color-blue-700); " +
   "--ring: var(--color-blue-500);";
+
+const OFFLINE_CSP = [
+  "default-src 'none'",
+  "base-uri 'none'",
+  "connect-src 'none'",
+  "font-src 'self' data:",
+  "form-action 'none'",
+  "frame-src 'none'",
+  "img-src 'self' data:",
+  "media-src 'self' data:",
+  "object-src 'none'",
+  "script-src 'unsafe-inline'",
+  "style-src 'unsafe-inline'",
+].join("; ");
 
 const OVERRIDES = `
 html, body { margin: 0; padding: 0; background: #000; }
@@ -14,8 +28,13 @@ body { color: rgb(231,233,234); font-family: TwitterChirp, -apple-system, "syste
 .xc-header-wrap { position: sticky; top: 0; z-index: 20; backdrop-filter: blur(12px); background: rgba(0,0,0,0.65); }
 .xc-header-wrap [data-testid="dm-conversation-header"] { position: static; }
 .xc-messages { flex: 1; padding-bottom: 8px; }
-.xc-composer-wrap { position: sticky; bottom: 0; z-index: 20; background: #000; pointer-events: none; }
 video { background: #000; }
+audio { display: block; max-width: 100%; }
+.xc-exported-voice-audio { display: none; }
+[data-xc-exported-voice] button[data-xc-voice-toggle] { position: relative; cursor: pointer; font-size: 0; }
+[data-xc-exported-voice] button[data-xc-voice-toggle]::before, [data-xc-exported-voice] button[data-xc-voice-toggle]::after { content: none !important; }
+[data-xc-exported-voice] button[data-xc-voice-toggle] > :not(.xc-voice-state-icon) { visibility: hidden; }
+.xc-voice-state-icon { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: currentColor; font: 600 16px/1 system-ui, sans-serif; pointer-events: none; }
 [data-card-link] { cursor: pointer; }
 .xc-zoomable { cursor: zoom-in; }
 .xc-lightbox { position: fixed; inset: 0; z-index: 9999; display: none; align-items: center; justify-content: center; background: rgba(0,0,0,0.93); }
@@ -82,6 +101,54 @@ export const PAGE_SCRIPT_SOURCE = `(function () {
     }
   }
 
+  function setVoiceState(item, button, indicator, playing) {
+    item.classList.toggle('xc-voice-playing', playing);
+    button.setAttribute('aria-label', playing ? 'Pause' : 'Play');
+    button.setAttribute('aria-pressed', playing ? 'true' : 'false');
+    indicator.textContent = playing ? '\u275a\u275a' : '\u25b6';
+  }
+
+  function pauseOtherVoices(current) {
+    var players = document.querySelectorAll('.xc-exported-voice-audio');
+    for (var i = 0; i < players.length; i++) {
+      if (players[i] !== current && !players[i].paused) players[i].pause();
+    }
+  }
+
+  function bindVoicePlayer(item) {
+    var audio = item.querySelector('.xc-exported-voice-audio');
+    var button = item.querySelector('button[aria-label="Play"], button[aria-label="Pause"]');
+    if (audio === null || button === null) return;
+    var indicator = document.createElement('span');
+    indicator.className = 'xc-voice-state-icon';
+    indicator.setAttribute('aria-hidden', 'true');
+    button.appendChild(indicator);
+    button.disabled = false;
+    button.setAttribute('data-xc-voice-toggle', 'true');
+    setVoiceState(item, button, indicator, false);
+    button.addEventListener('click', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (audio.paused) {
+        pauseOtherVoices(audio);
+        var started = audio.play();
+        if (started && typeof started.catch === 'function') {
+          started.catch(function () { setVoiceState(item, button, indicator, false); });
+        }
+      } else {
+        audio.pause();
+      }
+    });
+    audio.addEventListener('play', function () { setVoiceState(item, button, indicator, true); });
+    audio.addEventListener('pause', function () { setVoiceState(item, button, indicator, false); });
+    audio.addEventListener('ended', function () { setVoiceState(item, button, indicator, false); });
+  }
+
+  function installVoicePlayers() {
+    var items = document.querySelectorAll('[data-xc-exported-voice="true"]');
+    for (var i = 0; i < items.length; i++) bindVoicePlayer(items[i]);
+  }
+
   document.addEventListener('click', function (e) {
     if (overlay.contains(e.target)) {
       if (e.target.closest('.xc-lightbox-stage') === null) close();
@@ -104,17 +171,13 @@ export const PAGE_SCRIPT_SOURCE = `(function () {
   });
 
   window.addEventListener('load', markZoomable);
+  installVoicePlayers();
   markZoomable();
 })();`;
 
 const CLICK_SCRIPT = `<script>
 ${PAGE_SCRIPT_SOURCE}
 </${"script"}>`;
-
-const FALLBACK_COMPOSER = `
-<div style="display:flex;align-items:center;gap:10px;padding:10px 16px 14px;">
-  <div style="flex:1;display:flex;align-items:center;background:rgb(32,35,39);border-radius:9999px;padding:10px 16px;color:rgb(113,118,123);">Message</div>
-</div>`;
 
 export interface PageInputs {
   capture: Capture;
@@ -127,32 +190,28 @@ function escapeHtml(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-export function buildPage(inputs: PageInputs): string {
+function voicePlayer(item: CapturedItem, blobFileNames: Record<string, string>): string {
+  if (item.voiceMediaUrl === undefined) return "";
+  const filename = blobFileNames[item.voiceMediaUrl];
+  if (filename === undefined) return "";
+  return `<audio class="xc-exported-voice-audio" hidden preload="metadata" src="assets/${filename}" aria-label="Exported voice message"></audio>`;
+}
+
+export function* buildPageChunks(inputs: PageInputs): Generator<string> {
   const { capture, assetManifest, blobFileNames, fontFiles } = inputs;
   const css = rewriteFontUrls(capture.css, fontFiles);
   const options = { assetManifest, blobFileNames };
-
-  const itemsHtml = capture.order
-    .map((key) => {
-      const item = capture.items[key];
-      if (item === undefined) return "";
-      return `<div class="w-full">${rewriteItemHtml(item.html, options)}</div>`;
-    })
-    .join("\n");
-
   const headerHtml = rewriteItemHtml(capture.headerHtml, options);
-  const composerHtml =
-    capture.composerHtml.length > 0
-      ? rewriteItemHtml(capture.composerHtml, options)
-      : FALLBACK_COMPOSER;
   const htmlStyle = capture.htmlStyleAttr.length > 0 ? capture.htmlStyleAttr : DEFAULT_HTML_STYLE;
   const theme = capture.theme.length > 0 ? capture.theme : "dark";
 
-  return `<!doctype html>
+  yield `<!doctype html>
 <html lang="en" data-theme="${escapeHtml(theme)}" style='${htmlStyle.replace(/'/g, "&#39;")}'>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="${OFFLINE_CSP}">
 <title>${escapeHtml(capture.title)} - X chat export</title>
 <style>${css}</style>
 <style>${OVERRIDES}</style>
@@ -161,11 +220,22 @@ export function buildPage(inputs: PageInputs): string {
 <div class="xc-page">
   <div class="xc-header-wrap">${headerHtml}</div>
   <div class="xc-messages">
-${itemsHtml}
-  </div>
-  <div class="xc-composer-wrap">${composerHtml}</div>
+`;
+  for (const key of capture.order) {
+    const item = capture.items[key];
+    if (item === undefined) continue;
+    const html = rewriteItemHtml(item.html, options);
+    const player = voicePlayer(item, blobFileNames);
+    const voiceAttribute = player.length > 0 ? ' data-xc-exported-voice="true"' : "";
+    yield `<div class="w-full"${voiceAttribute}>${html}${player}</div>\n`;
+  }
+  yield `  </div>
 </div>
 ${CLICK_SCRIPT}
 </body>
 </html>`;
+}
+
+export function buildPage(inputs: PageInputs): string {
+  return [...buildPageChunks(inputs)].join("");
 }
