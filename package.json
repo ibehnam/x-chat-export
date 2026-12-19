@@ -2,6 +2,7 @@
   "name": "x-chat-exporter",
   "version": "0.1.0",
   "description": "Browser extension that exports an X chat conversation to a standalone offline HTML page with all media",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "scripts": {

@@ -154,3 +154,7 @@ The tests cover long incremental transfers, ZIP64 streaming, offline media rewri
 ## Provenance
 
 This project began from [pulkitxm/x-chat-exporter](https://github.com/pulkitxm/x-chat-exporter) and was expanded with bounded long-chat capture, local streaming storage, ZIP64 output, voice-message export, stricter read-only guarantees, offline hardening, and regression coverage.
+
+## License
+
+MITNC-1.0; see [`LICENSE`](LICENSE).

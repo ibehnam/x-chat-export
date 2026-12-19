@@ -1,5 +1,13 @@
 const forbiddenCharacter = String.fromCodePoint(0x2014);
-const result = Bun.spawnSync(["git", "grep", "-n", forbiddenCharacter, "--", "."]);
+const result = Bun.spawnSync([
+  "git",
+  "grep",
+  "-n",
+  forbiddenCharacter,
+  "--",
+  ".",
+  ":(exclude)LICENSE",
+]);
 
 if (result.exitCode === 1) {
   console.info("no prohibited dash characters found");
